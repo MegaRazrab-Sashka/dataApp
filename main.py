@@ -4,15 +4,17 @@ from __future__ import annotations
 import sys
 import psycopg
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFormLayout, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QSpinBox, QTableView, QVBoxLayout, QWidget,
-    QComboBox, QHeaderView, QGroupBox
+    QComboBox, QHeaderView, QGroupBox, QPlainTextEdit
 )
 
 from db import Database, QueryError
+from sql_guard import SqlGuardError
+from validators import validate_record
 
 class ConnectDialog(QDialog):
     # ... (Без изменений) ...
@@ -46,7 +48,6 @@ class ConnectDialog(QDialog):
 
 
 class RecordDialog(QDialog):
-    # ... (Без изменений) ...
     def __init__(self, db: Database, record_data: dict = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Редактирование записи" if record_data else "Новая запись")
@@ -58,16 +59,31 @@ class RecordDialog(QDialog):
         self.otcs = db.get_dict("otcs", "oid", "o_value")
         self.streets = db.get_dict("streets", "sid", "s_value")
 
-        self.fam_cb = self._create_combo(self.fams)
-        self.name_cb = self._create_combo(self.names)
-        self.otc_cb = self._create_combo(self.otcs)
-        self.street_cb = self._create_combo(self.streets)
+        self.fam_cb = self._create_editable_combo(
+            self.fams, "Выберите или введите фамилию",
+            "Новая фамилия будет добавлена при сохранении записи."
+        )
+        self.name_cb = self._create_editable_combo(
+            self.names, "Выберите или введите имя",
+            "Новое имя будет добавлено при сохранении записи."
+        )
+        self.otc_cb = self._create_editable_combo(
+            self.otcs, "Выберите или введите отчество",
+            "Новое отчество будет добавлено при сохранении записи."
+        )
+        self.street_cb = self._create_editable_combo(
+            self.streets, "Выберите или введите улицу",
+            "Новая улица будет добавлена при сохранении записи."
+        )
 
         self.kor = QSpinBox()
         self.kor.setRange(0, 9999)
         self.dom = QSpinBox()
         self.dom.setRange(0, 9999)
+        self.dom.setSpecialValueText("Не указан")
+        self.kor.setSpecialValueText("Нет корпуса")
         self.tel = QLineEdit()
+        self.tel.setPlaceholderText("+7 900 123-45-67")
 
         form = QFormLayout(self)
         form.addRow("Фамилия:", self.fam_cb)
@@ -84,38 +100,71 @@ class RecordDialog(QDialog):
         form.addRow(buttons)
 
         if record_data:
-            self._set_combo_value(self.fam_cb, self.fams, record_data['fam'])
-            self._set_combo_value(self.name_cb, self.names, record_data['name'])
-            self._set_combo_value(self.otc_cb, self.otcs, record_data['otc'])
-            self._set_combo_value(self.street_cb, self.streets, record_data['street'])
-            self.kor.setValue(record_data['kor'])
-            self.dom.setValue(record_data['dom'])
-            self.tel.setText(record_data['tel'] or "")
+            self._set_combo_value(self.fam_cb, record_data["fam_id"])
+            self._set_combo_value(self.name_cb, record_data["name_id"])
+            self._set_combo_value(self.otc_cb, record_data["otc_id"])
+            self._set_combo_value(self.street_cb, record_data["street_id"])
+            self.kor.setValue(record_data["kor"] or 0)
+            self.dom.setValue(record_data["dom"] or 0)
+            self.tel.setText(str(record_data["tel"]) if record_data["tel"] is not None else "")
 
-    def _create_combo(self, items: list, add_empty=True) -> QComboBox:
+    def _create_combo(self, items: list, empty_text="-- Выберите --") -> QComboBox:
         cb = QComboBox()
-        if add_empty:
-            cb.addItem("-- Все --", None)
+        cb.addItem(empty_text, None)
         for id_val, text in items:
             cb.addItem(text, id_val)
         return cb
 
-    def _set_combo_value(self, cb: QComboBox, items: list, text_val: str):
-        for idx, (id_val, text) in enumerate(items):
-            if text == text_val:
-                cb.setCurrentIndex(idx)
-                break
+    def _create_editable_combo(self, items, placeholder, tooltip):
+        cb = self._create_combo(items, empty_text="")
+        cb.setEditable(True)
+        cb.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        cb.lineEdit().setPlaceholderText(placeholder)
+        cb.setToolTip(tooltip)
+        return cb
+
+    def _get_editable_combo_value(self, cb):
+        text = cb.currentText().strip()
+        index = cb.currentIndex()
+        # После ручного ввода currentData может относиться к старому пункту.
+        if index >= 0 and text == cb.itemText(index).strip():
+            item_id = cb.itemData(index)
+            if item_id is not None:
+                return item_id, None
+        return None, text
+
+    def _set_combo_value(self, cb: QComboBox, id_val):
+        # findData ищет реальный ID, независимо от индекса и совпадений текста.
+        index = cb.findData(id_val) if id_val is not None else 0
+        cb.setCurrentIndex(index if index >= 0 else 0)
 
     def get_data(self) -> dict:
+        fam_id, fam_value = self._get_editable_combo_value(self.fam_cb)
+        name_id, name_value = self._get_editable_combo_value(self.name_cb)
+        otc_id, otc_value = self._get_editable_combo_value(self.otc_cb)
+        street_id, street_value = self._get_editable_combo_value(self.street_cb)
         return {
-            "fam_id": self.fam_cb.currentData(),
-            "name_id": self.name_cb.currentData(),
-            "otc_id": self.otc_cb.currentData(),
-            "street_id": self.street_cb.currentData(),
+            "fam_id": fam_id,
+            "fam_value": fam_value,
+            "name_id": name_id,
+            "name_value": name_value,
+            "otc_id": otc_id,
+            "otc_value": otc_value,
+            "street_id": street_id,
+            "street_value": street_value,
             "kor": self.kor.value(),
             "dom": self.dom.value(),
             "tel": self.tel.text().strip()
         }
+
+    def accept(self):
+        """Ошибочные данные не закрывают диалог."""
+        try:
+            validate_record(**self.get_data())
+        except ValueError as e:
+            QMessageBox.warning(self, "Проверьте данные", str(e))
+            return
+        super().accept()
 
 
 class FilterWidget(QGroupBox):
@@ -150,25 +199,33 @@ class FilterWidget(QGroupBox):
 
     def load_dicts(self):
         """Загружает справочники в комбобоксы."""
-        self.fam_cb.clear()
-        self.fam_cb.addItem("-- Все --", None)
-        for id_val, text in self.db.get_dict("fam", "fid", "f_value"):
-            self.fam_cb.addItem(text, id_val)
+        self.reload_families()
+        self.reload_names()
+        self.reload_patronymics()
+        self.reload_streets()
 
-        self.name_cb.clear()
-        self.name_cb.addItem("-- Все --", None)
-        for id_val, text in self.db.get_dict("ns", "nid", "name_value"):
-            self.name_cb.addItem(text, id_val)
+    def _reload_filter(self, cb, table, id_col, val_col):
+        """Обновляет справочник, не сбрасывая текущий фильтр."""
+        selected_id = cb.currentData()
+        items = self.db.get_dict(table, id_col, val_col)
+        cb.clear()
+        cb.addItem("-- Все --", None)
+        for id_val, text in items:
+            cb.addItem(text, id_val)
+        index = cb.findData(selected_id) if selected_id is not None else 0
+        cb.setCurrentIndex(index if index >= 0 else 0)
 
-        self.otc_cb.clear()
-        self.otc_cb.addItem("-- Все --", None)
-        for id_val, text in self.db.get_dict("otcs", "oid", "o_value"):
-            self.otc_cb.addItem(text, id_val)
+    def reload_families(self):
+        self._reload_filter(self.fam_cb, "fam", "fid", "f_value")
 
-        self.street_cb.clear()
-        self.street_cb.addItem("-- Все --", None)
-        for id_val, text in self.db.get_dict("streets", "sid", "s_value"):
-            self.street_cb.addItem(text, id_val)
+    def reload_names(self):
+        self._reload_filter(self.name_cb, "ns", "nid", "name_value")
+
+    def reload_patronymics(self):
+        self._reload_filter(self.otc_cb, "otcs", "oid", "o_value")
+
+    def reload_streets(self):
+        self._reload_filter(self.street_cb, "streets", "sid", "s_value")
 
     def get_filters(self) -> dict:
         """Собирает текущие значения фильтров."""
@@ -191,6 +248,86 @@ class FilterWidget(QGroupBox):
         self.dom_input.clear()
 
 
+class SqlConsole(QGroupBox):
+    """Панель для ручных SQL-запросов: только чтение, один запрос за раз."""
+
+    def __init__(self, db: Database, parent: QWidget | None = None) -> None:
+        super().__init__("SQL-запрос (только чтение: один SELECT / WITH / VALUES / TABLE)", parent)
+        self.db = db
+
+        self.editor = QPlainTextEdit()
+        self.editor.setPlaceholderText("SELECT * FROM main LIMIT 10        (Ctrl+Enter — выполнить)")
+        self.editor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.editor.setMaximumHeight(90)
+
+        self.run_btn = QPushButton("Выполнить (Ctrl+Enter)")
+        self.run_btn.clicked.connect(self.run)
+        for key in ("Ctrl+Return", "Ctrl+Enter"):
+            shortcut = QShortcut(QKeySequence(key), self.editor)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(self.run)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+
+        self.model = QStandardItemModel()
+        self.view = QTableView()
+        self.view.setModel(self.model)
+        self.view.setAlternatingRowColors(True)
+        self.view.setSortingEnabled(True)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.run_btn)
+        buttons.addWidget(self.status, 1)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.editor)
+        layout.addLayout(buttons)
+        layout.addWidget(self.view, 1)
+
+    def _show_error(self, text: str) -> None:
+        self.status.setStyleSheet("color: #c0392b;")
+        self.status.setText(text)
+
+    def _show_info(self, text: str) -> None:
+        self.status.setStyleSheet("")
+        self.status.setText(text)
+
+    def run(self) -> None:
+        try:
+            headers, rows, truncated, secs = self.db.run_readonly_query(self.editor.toPlainText())
+        except SqlGuardError as e:
+            self._show_error(f"Запрос отклонён проверкой безопасности: {e}")
+            return
+        except QueryError as e:
+            self._show_error(str(e))
+            return
+        except psycopg.Error as e:
+            msg = (e.diag.message_primary or str(e)).strip()
+            self._show_error(f"Ошибка БД: {msg}")
+            return
+
+        self.model.clear()
+        self.model.setHorizontalHeaderLabels(headers)
+        for row in rows:
+            items = []
+            for val in row:
+                item = QStandardItem()
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    item.setData(val, Qt.ItemDataRole.DisplayRole)  # числа сортируются как числа
+                else:
+                    item.setText("NULL" if val is None else str(val))
+                item.setEditable(False)
+                items.append(item)
+            self.model.appendRow(items)
+        self.view.resizeColumnsToContents()
+
+        note = f"Строк: {len(rows)}"
+        if truncated:
+            note += " (результат обрезан — показаны первые строки, добавьте LIMIT/WHERE)"
+        self._show_info(f"{note} · {secs:.3f} с")
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -202,6 +339,9 @@ class MainWindow(QMainWindow):
         btn_toggle_filters = QPushButton("Фильтры")
         btn_toggle_filters.setCheckable(True)
         btn_toggle_filters.clicked.connect(self.toggle_filters)
+        btn_toggle_sql = QPushButton("SQL-запрос")
+        btn_toggle_sql.setCheckable(True)
+        btn_toggle_sql.clicked.connect(self.toggle_sql_console)
 
         self.btn_add = QPushButton("Добавить")
         self.btn_add.clicked.connect(self.add_record)
@@ -212,6 +352,7 @@ class MainWindow(QMainWindow):
 
         top_panel = QHBoxLayout()
         top_panel.addWidget(btn_toggle_filters)
+        top_panel.addWidget(btn_toggle_sql)
         top_panel.addStretch()
         top_panel.addWidget(self.btn_add)
         top_panel.addWidget(self.btn_edit)
@@ -250,6 +391,10 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.filter_widget)
         main_layout.addWidget(self.view, 1)
 
+        self.sql_console = SqlConsole(self.db)
+        self.sql_console.setVisible(False)  # скрыта по умолчанию
+        main_layout.addWidget(self.sql_console, 1)
+
         central_widget = QWidget()
         central_widget.setLayout(main_layout)
         self.setCentralWidget(central_widget)
@@ -259,6 +404,9 @@ class MainWindow(QMainWindow):
 
     def toggle_filters(self):
         self.filter_widget.setVisible(not self.filter_widget.isVisible())
+
+    def toggle_sql_console(self):
+        self.sql_console.setVisible(not self.sql_console.isVisible())
 
     def _set_crud_enabled(self, state: bool):
         self.btn_add.setEnabled(state)
@@ -334,42 +482,38 @@ class MainWindow(QMainWindow):
         uid_item = self.model.item(row_idx, 0)
         return int(uid_item.text())
 
-    def _get_row_data(self, row_idx: int) -> dict:
-        return {
-            "fam": self.model.item(row_idx, 1).text(),
-            "name": self.model.item(row_idx, 2).text(),
-            "otc": self.model.item(row_idx, 3).text(),
-            "street": self.model.item(row_idx, 4).text(),
-            "kor": int(self.model.item(row_idx, 5).text()) if self.model.item(row_idx, 5).text() not in ("NULL", "") else 0,
-            "dom": int(self.model.item(row_idx, 6).text()) if self.model.item(row_idx, 6).text() not in ("NULL", "") else 0,
-            "tel": self.model.item(row_idx, 7).text() if self.model.item(row_idx, 7).text() != "NULL" else "",
-        }
-
     def add_record(self) -> None:
-        dlg = RecordDialog(self.db, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            data = dlg.get_data()
-            try:
-                self.db.add_record(**data)
-                self.refresh_data()
-            except psycopg.Error as e:
-                QMessageBox.critical(self, "Ошибка БД", str(e).strip())
+        try:
+            dlg = RecordDialog(self.db, parent=self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            self.db.add_record(**dlg.get_data())
+        except (psycopg.Error, QueryError, ValueError) as e:
+            QMessageBox.critical(self, "Ошибка сохранения", str(e).strip())
+            return
+        self._refresh_after_save()
 
     def edit_record(self) -> None:
         uid = self._get_selected_uid()
-        if not uid: return
+        if uid is None:
+            return
+        try:
+            row_data = self.db.get_record_for_edit(uid)
+            dlg = RecordDialog(self.db, record_data=row_data, parent=self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            self.db.update_record(uid, **dlg.get_data())
+        except (psycopg.Error, QueryError, ValueError) as e:
+            QMessageBox.critical(self, "Ошибка сохранения", str(e).strip())
+            return
+        self._refresh_after_save()
 
-        row_idx = self.view.selectionModel().selectedRows()[0].row()
-        row_data = self._get_row_data(row_idx)
-
-        dlg = RecordDialog(self.db, record_data=row_data, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            data = dlg.get_data()
-            try:
-                self.db.update_record(uid, **data)
-                self.refresh_data()
-            except psycopg.Error as e:
-                QMessageBox.critical(self, "Ошибка БД", str(e).strip())
+    def _refresh_after_save(self):
+        try:
+            self.filter_widget.load_dicts()
+        except (psycopg.Error, QueryError) as e:
+            QMessageBox.warning(self, "Запись сохранена", f"Не удалось обновить справочники: {e}")
+        self.refresh_data()
 
     def delete_record(self) -> None:
         uid = self._get_selected_uid()
